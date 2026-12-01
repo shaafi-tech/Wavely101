@@ -1,0 +1,95 @@
+name: Build Wavley101 APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "master" ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 3. Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: 4. Setup Android SDK & Accept Licenses
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/bin:$ANDROID_HOME/platform-tools:$PATH" >> $GITHUB_ENV
+          mkdir -p "$ANDROID_HOME/licenses"
+          SDKMANAGER=$(command -v sdkmanager || find "$ANDROID_HOME" -name "sdkmanager" -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          fi
+
+      - name: 5. Extract ZIP & Detect Project Root
+        id: paths
+        run: |
+          for z in *.zip */*.zip; do
+            if [ -f "$z" ]; then
+              unzip -o -q "$z" -d extracted_zip || true
+            fi
+          done
+          PKG_PATH=$(find . -maxdepth 4 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+          if [ -z "$PKG_PATH" ]; then
+            echo "ERROR: package.json not found!"
+            exit 1
+          fi
+          DIR=$(dirname "$PKG_PATH")
+          echo "Detected project dir: $DIR"
+          echo "DIR=$DIR" >> $GITHUB_OUTPUT
+
+      - name: 6. Install Dependencies, Run Tests & Build Web
+        working-directory: ${{ steps.paths.outputs.DIR }}
+        run: |
+          npm install
+          if [ -f "tests/mediastore-permission.test.mjs" ]; then
+            node tests/mediastore-permission.test.mjs
+          fi
+          if [ -f "scripts/build-web.mjs" ]; then
+            node scripts/build-web.mjs
+          fi
+          if [ -f "tests/project-check.mjs" ]; then
+            node tests/project-check.mjs
+          fi
+
+      - name: 7. Sync Capacitor Android & Apply Native Patches
+        working-directory: ${{ steps.paths.outputs.DIR }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          if [ -f "scripts/patch-android.mjs" ]; then
+            node scripts/patch-android.mjs
+          fi
+
+      - name: 8. Build Debug APK
+        working-directory: ${{ steps.paths.outputs.DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: 9. Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wavley101-Debug-APK
+          path: ${{ steps.paths.outputs.DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
